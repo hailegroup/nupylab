@@ -25,21 +25,19 @@ TECHNIQUES: tuple = AC_TECHNIQUES + DC_TECHNIQUES
 #: Techniques controlled by potential. The rest are controlled by current.
 POTENTIAL_CONTROLLED: tuple = ("PEIS", "SPEIS", "CA")
 
-#: Current ranges offered on screen, in the order a user reads them, mapped to
-#: the names the EC-Lab library takes. `Auto` lets the instrument choose.
+#: Current ranges offered on screen, largest first, mapped to the names the
+#: EC-Lab library takes. `Auto` lets the instrument choose. The ranges below
+#: 1 uA that the hardware also has are left off: they are for currents a
+#: solid-state cell on this station does not reach.
 I_RANGE_CHOICES: dict = {
     "Auto": "KBIO_IRANGE_AUTO",
-    "100 pA": "KBIO_IRANGE_100pA",
-    "1 nA": "KBIO_IRANGE_1nA",
-    "10 nA": "KBIO_IRANGE_10nA",
-    "100 nA": "KBIO_IRANGE_100nA",
-    "1 uA": "KBIO_IRANGE_1uA",
-    "10 uA": "KBIO_IRANGE_10uA",
-    "100 uA": "KBIO_IRANGE_100uA",
-    "1 mA": "KBIO_IRANGE_1mA",
-    "10 mA": "KBIO_IRANGE_10mA",
-    "100 mA": "KBIO_IRANGE_100mA",
     "1 A": "KBIO_IRANGE_1A",
+    "100 mA": "KBIO_IRANGE_100mA",
+    "10 mA": "KBIO_IRANGE_10mA",
+    "1 mA": "KBIO_IRANGE_1mA",
+    "100 uA": "KBIO_IRANGE_100uA",
+    "10 uA": "KBIO_IRANGE_10uA",
+    "1 uA": "KBIO_IRANGE_1uA",
 }
 
 #: Bandwidths offered on screen, 1 slowest and 9 fastest.
@@ -572,6 +570,7 @@ class Biologic(NupylabInstrument):
                 self._final_poll = False
                 self._abort_callback = abort_callback
                 self._last_toggle = 0.0
+                self._started_at: Optional[float] = None
                 self._z_re: List[float] = []
                 self._z_im: List[float] = []
                 # CA and CP plot current over time where EIS plots a Nyquist
@@ -664,6 +663,23 @@ class Biologic(NupylabInstrument):
                 self.e_range_label.setStyleSheet("color: gray;")
                 self.e_range_label.setToolTip(E_RANGE_TOOLTIP)
                 layout.addRow(self.e_range_label)
+
+                # How long the settings above will take, so that a sweep down
+                # to millihertz is seen for what it is before it is started
+                self.estimate_label = QtWidgets.QLabel("")
+                self.estimate_label.setStyleSheet("color: gray;")
+                self.estimate_label.setWordWrap(True)
+                self.estimate_label.setToolTip(
+                    "Roughly how long one scan takes, from the periods the "
+                    "instrument waits and averages at each frequency plus a "
+                    "fixed cost per point. The hold before the scan is "
+                    "counted separately. What a scan really took is written "
+                    "to the log as it finishes."
+                )
+                layout.addRow(self.estimate_label)
+                for field in (self.max_freq, self.min_freq, self.duration_step):
+                    field.value_changed.connect(self._update_estimate)
+                self.ppd.valueChanged.connect(self._update_estimate)
 
                 btn_layout = QtWidgets.QHBoxLayout()
                 btn_layout.setSpacing(4)
@@ -802,6 +818,34 @@ class Biologic(NupylabInstrument):
                 self.run_btn.setText(
                     "Run EIS" if sweeping else f"Run {technique}"
                 )
+                self._update_estimate()
+
+            def _update_estimate(self, *_):
+                """Say how long the settings as they stand would take."""
+                technique = self.technique.currentText()
+                try:
+                    seconds = estimate_scan_seconds(
+                        technique,
+                        self.duration_step.value(),
+                        self.max_freq.value(),
+                        self.min_freq.value(),
+                        self.ppd.value(),
+                    )
+                except Exception:
+                    seconds = None
+                if technique in DC_TECHNIQUES:
+                    self.estimate_label.setText(
+                        f"~{format_duration(seconds)} to run"
+                    )
+                    return
+                if seconds is None:
+                    self.estimate_label.setText("Scan time: set the frequencies")
+                    return
+                text = f"~{format_duration(seconds)} / scan"
+                hold = self.duration_step.value()
+                if hold > 0:
+                    text += f" after a {format_duration(hold * 60)} hold"
+                self.estimate_label.setText(text)
 
             def _retip(self, field, tip):
                 """Change a row's explanation on both halves of the row."""
@@ -881,6 +925,7 @@ class Biologic(NupylabInstrument):
                     instrument.start()
                     self._z_re, self._z_im = [], []
                     self._dc_times, self._dc_current = [], []
+                    self._started_at = time.monotonic()
                     self.live_plot.clear()
                     self._set_running(True)
                     self.timer.start(1000)
@@ -979,11 +1024,22 @@ class Biologic(NupylabInstrument):
                     if self._final_poll:
                         self.timer.stop()
                         self._set_running(False)
+                        points = self._point_count()
                         self.status_label.setText(
-                            f"Status: {technique} complete "
-                            f"({self._point_count()} points)"
+                            f"Status: {technique} complete ({points} points)"
                         )
-                        _control_log.info("Biologic %s complete", technique)
+                        # What it really took, which is what to set
+                        # SWEEP_POINT_OVERHEAD_S from if the estimate is off
+                        if self._started_at is None:
+                            _control_log.info("Biologic %s complete", technique)
+                        else:
+                            elapsed = time.monotonic() - self._started_at
+                            _control_log.info(
+                                "Biologic %s complete: %s for %d points, "
+                                "the hold included",
+                                technique, format_duration(elapsed), points,
+                            )
+                            self._started_at = None
                     else:
                         self._final_poll = True
 
@@ -1105,6 +1161,113 @@ CP_DICT = {
     "e_range": "KBIO_ERANGE_2_5",
     "bandwidth": "KBIO_BW_8",
 }
+
+#: Fixed cost per frequency point, in seconds: the instrument settling and
+#: the data coming back, neither of which scales with the frequency. It
+#: dominates the high-frequency end of a sweep, where a period is microseconds
+#: and the point still takes a moment. Measured against a real sweep it would
+#: be exact; until then it is an educated figure, and a sweep that is mostly
+#: high-frequency points is where it matters. :meth:`control_widget` logs the
+#: measured time of every sweep it runs, which is what to set this from.
+SWEEP_POINT_OVERHEAD_S: float = 0.3
+
+
+def sweep_frequencies(
+    maximum_frequency: float, minimum_frequency: float, points_per_decade: int
+) -> List[float]:
+    """Get the frequencies a sweep visits, highest first.
+
+    Spaced as :meth:`Biologic._initialize_eis` asks the instrument for them.
+
+    Args:
+        maximum_frequency: frequency the sweep starts at, in Hz.
+        minimum_frequency: frequency it ends at, in Hz.
+        points_per_decade: points per decade of frequency.
+
+    Returns:
+        List of frequencies in Hz, or empty if the arguments make no sweep.
+    """
+    if not (maximum_frequency > 0 and minimum_frequency > 0):
+        return []
+    if minimum_frequency >= maximum_frequency or points_per_decade <= 0:
+        return []
+    decades = np.log10(maximum_frequency) - np.log10(minimum_frequency)
+    count = round(decades * points_per_decade) + 1
+    return list(np.logspace(
+        np.log10(maximum_frequency), np.log10(minimum_frequency), count
+    ))
+
+
+def estimate_scan_seconds(
+    technique: str,
+    duration_step: float,
+    maximum_frequency: float = 0.0,
+    minimum_frequency: float = 0.0,
+    points_per_decade: int = 0,
+) -> Optional[float]:
+    """Estimate how long one run of a technique takes.
+
+    A sweep spends, at each frequency, the periods it waits to settle plus the
+    periods it averages over, so the low-frequency end costs far more than the
+    high. A fixed cost per point, :data:`SWEEP_POINT_OVERHEAD_S`, covers what
+    does not scale with frequency. SPEIS and SGEIS repeat the sweep once per
+    step, which is counted. The initial hold is not: it is reported beside
+    this rather than folded into it.
+
+    CA and CP have no sweep, so their time is the hold itself.
+
+    Args:
+        technique: one of :data:`TECHNIQUES`.
+        duration_step: hold in minutes, which for `CA` and `CP` is the whole
+            measurement.
+        maximum_frequency: frequency a sweep starts at, in Hz.
+        minimum_frequency: frequency it ends at, in Hz.
+        points_per_decade: points per decade of frequency.
+
+    Returns:
+        Seconds for one scan, or None if the arguments do not describe one.
+    """
+    technique = technique.upper()
+    if technique in DC_TECHNIQUES:
+        return max(duration_step, 0.0) * 60
+    if technique not in AC_TECHNIQUES:
+        return None
+    frequencies = sweep_frequencies(
+        maximum_frequency, minimum_frequency, points_per_decade
+    )
+    if not frequencies:
+        return None
+    technique_dict = globals()[technique + "_DICT"]
+    periods = (
+        technique_dict.get("wait_for_steady", 1.0)
+        + technique_dict.get("average_n_times", 1)
+    )
+    seconds = sum(periods / f + SWEEP_POINT_OVERHEAD_S for f in frequencies)
+    # A staircase technique runs the whole sweep at each step
+    steps = technique_dict.get("step_number", 0)
+    return seconds * max(steps, 1)
+
+
+def format_duration(seconds: Optional[float]) -> str:
+    """Write a number of seconds the way a user would say it.
+
+    Args:
+        seconds: a duration, or None if it is not known.
+
+    Returns:
+        Text such as `45s`, `1m06s` or `2h14m`, or `—` for None.
+    """
+    if seconds is None or seconds != seconds or seconds < 0:
+        return "—"
+    seconds = round(seconds)
+    if seconds < 60:
+        return f"{seconds}s"
+    minutes, seconds = divmod(seconds, 60)
+    if minutes < 60:
+        return f"{minutes}m{seconds:02d}s"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours}h{minutes:02d}m"
+
 
 _RANGE_UNITS = {"pA": 1e-12, "nA": 1e-9, "uA": 1e-6, "mA": 1e-3, "A": 1.0}
 
