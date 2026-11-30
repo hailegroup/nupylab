@@ -1270,19 +1270,16 @@ class S2Procedure(nupylab_procedure.NupylabProcedure):
     # Number of plots is determined by the longer of X_AXIS or Y_AXIS
     # An entry naming two columns gives one plot with left and right y axes
     # A list shorter than the number of docks has its last entry reused, so
-    # everything after the three Bode and Nyquist docks is plotted against
-    # time. The |Z| and the phase docks are both halves of one Bode plot and
-    # both belong over frequency.
+    # everything after the Nyquist and Bode docks is plotted against time. The
+    # Bode dock carries both halves of the plot, |Z| and phase, over frequency.
     X_AXIS: List[str] = [
         "Z_re (ohm)",
-        "Frequency (Hz)",
         "Frequency (Hz)",
         "Time (s)",
     ]
     Y_AXIS: List[Union[str, Tuple[str, str]]] = [
         "-Z_im (ohm)",
-        "|Z| (ohm)",
-        "Phase (degrees)",
+        ("|Z| (ohm)", "Phase (degrees)"),
         ("Ewe (V)", "I (A)"),
         "Furnace Temperature (degC)",
         "pO2 (atm)",

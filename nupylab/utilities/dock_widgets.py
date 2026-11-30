@@ -865,6 +865,7 @@ class DualAxisPlotWidget(SetpointPlotWidget):
             if curve not in self._right_setpoint_curves:
                 self.right_viewbox.addItem(curve)
                 self._right_setpoint_curves.append(curve)
+                self._apply_log_mode()
             self._point_setpoint_curves([curve], self.y_axis_right)
             return
         curve.y = self.columns_y_right.currentText()
@@ -874,6 +875,19 @@ class DualAxisPlotWidget(SetpointPlotWidget):
             return
         self.right_viewbox.addItem(curve)
         self._right_curves.append(curve)
+        self._apply_log_mode()
+
+    def _apply_log_mode(self) -> None:
+        """Draw a curve that just joined the right axis the way the dock is drawn.
+
+        The plot item gives its own items their log mode as it takes them, but
+        a right-axis curve belongs to a view box of its own, which only the
+        dock's own refresh reaches. Its curves are made before they are loaded,
+        so the refresh that follows making them does not yet see this one.
+        """
+        refresh = getattr(self, "_refresh_log_mode", None)
+        if refresh is not None:
+            refresh()
 
     def remove(self, curve) -> None:
         """Remove `curve` from the axis it was added to."""

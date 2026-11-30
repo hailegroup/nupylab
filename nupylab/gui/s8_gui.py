@@ -119,11 +119,15 @@ class S8Procedure(nupylab_procedure.NupylabProcedure):
     X_AXIS: List[str] = ["Z_re (ohm)","Frequency (Hz)", "Time (s)"]
     Y_AXIS: List[Union[str, Tuple[str, str]]] = [
         "-Z_im (ohm)",
-        "|Z| (ohm)",
-        "Phase (degrees)",
+        ("|Z| (ohm)", "Phase (degrees)"),
         ("Ewe (V)", "I (A)"),
         "Furnace Temperature (degC)",
     ]
+    # A frequency sweep runs over decades, from MHz to mHz, and on a linear
+    # axis all but the top decade of it is squeezed into nothing. A dock
+    # showing frequency draws that axis on a log scale, whichever axis it is
+    # on, and goes back to linear when moved off it.
+    LOG_COLUMNS: Tuple[str, ...] = ("Frequency (Hz)",)
     # Inputs must match name of selected procedure parameters
     INPUTS: List[str] = [
         "record_time",
