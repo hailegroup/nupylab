@@ -16,6 +16,67 @@ if TYPE_CHECKING:
 
 _control_log = logging.getLogger('nupylab.instrument_control')
 
+#: Impedance techniques, which sweep frequency about a bias.
+AC_TECHNIQUES: tuple = ("PEIS", "SPEIS", "GEIS", "SGEIS")
+#: Steady techniques, which hold a potential (CA) or a current (CP).
+DC_TECHNIQUES: tuple = ("CA", "CP")
+#: Every technique this class can run.
+TECHNIQUES: tuple = AC_TECHNIQUES + DC_TECHNIQUES
+#: Techniques controlled by potential. The rest are controlled by current.
+POTENTIAL_CONTROLLED: tuple = ("PEIS", "SPEIS", "CA")
+
+#: Current ranges offered on screen, in the order a user reads them, mapped to
+#: the names the EC-Lab library takes. `Auto` lets the instrument choose.
+I_RANGE_CHOICES: dict = {
+    "Auto": "KBIO_IRANGE_AUTO",
+    "100 pA": "KBIO_IRANGE_100pA",
+    "1 nA": "KBIO_IRANGE_1nA",
+    "10 nA": "KBIO_IRANGE_10nA",
+    "100 nA": "KBIO_IRANGE_100nA",
+    "1 uA": "KBIO_IRANGE_1uA",
+    "10 uA": "KBIO_IRANGE_10uA",
+    "100 uA": "KBIO_IRANGE_100uA",
+    "1 mA": "KBIO_IRANGE_1mA",
+    "10 mA": "KBIO_IRANGE_10mA",
+    "100 mA": "KBIO_IRANGE_100mA",
+    "1 A": "KBIO_IRANGE_1A",
+}
+
+#: Bandwidths offered on screen, 1 slowest and 9 fastest.
+BANDWIDTH_CHOICES: dict = {str(n): f"KBIO_BW_{n}" for n in range(1, 10)}
+
+#: What the two settings do, shown on hover wherever they are offered.
+I_RANGE_TOOLTIP: str = (
+    "Full scale of the current measurement.\n\n"
+    "Auto lets the instrument pick a range per point, which suits a cell "
+    "whose current is unknown or changes by decades, at the cost of a "
+    "settling glitch each time it switches.\n\n"
+    "Fixing the range removes those glitches and gives the steadiest, "
+    "lowest-noise reading, but a current above the range is clipped and "
+    "recorded wrongly, so pick one above the largest current expected. "
+    "A range far above it wastes resolution.\n\n"
+    "In CP the applied current is produced from this range, so a fixed "
+    "range near the current being applied gives the most accurate control."
+)
+BANDWIDTH_TOOLTIP: str = (
+    "Speed of the control loop that holds the applied potential or "
+    "current, 1 slowest and 9 fastest.\n\n"
+    "A higher bandwidth settles faster and follows quick changes, which "
+    "a fast measurement needs, but on a cell with high impedance or a lot "
+    "of stray capacitance it can ring or oscillate.\n\n"
+    "A lower bandwidth is stable on those cells and quieter, but it is "
+    "slow to settle and will round off the start of a step.\n\n"
+    "8 suits most solid-state cells. Drop it if the measurement is noisy "
+    "or unstable."
+)
+E_RANGE_TOOLTIP: str = (
+    "Full scale of the potential measurement, set in code per technique.\n\n"
+    "A narrower range resolves a small potential more finely, but a "
+    "potential outside it is clipped and recorded wrongly. The impedance "
+    "techniques use +/-2.5 V, which covers a solid-state cell; a cell "
+    "driven further than that needs a wider range."
+)
+
 
 class Biologic(NupylabInstrument):
     """Biologic instrument class. Abstracts driver for NUPyLab procedures.
@@ -71,6 +132,7 @@ class Biologic(NupylabInstrument):
         self._measuring_ocv: bool = False
         self._finished: bool = False
         self._eis_condition = None
+        self._technique: Optional[str] = None
         self._port = port
         self._model = model
         self._eclib_path = eclib_path
@@ -174,7 +236,54 @@ class Biologic(NupylabInstrument):
                     f"Biologic technique {technique} does not contain "
                     f"keyword argument {key}"
                 )
+        # Checking the keys and then dropping them would silently ignore
+        # anything a caller set, the current range and bandwidth included
+        technique_dict.update(kwargs)
         self._eis = eis(**technique_dict)
+
+    def _initialize_dc(
+        self,
+        applied_step: float,
+        duration_step: float,
+        record_time: float,
+        technique: str,
+        dc: Type[Technique],
+        **kwargs,
+    ) -> None:
+        """Build the CA or CP technique to run once the condition is met.
+
+        Args:
+            applied_step: potential in V for CA, or current in A for CP.
+            duration_step: how long to hold it, in minutes.
+            record_time: time between recording events, in seconds.
+            technique: `CA` or `CP`.
+            dc: the driver technique class to build.
+            **kwargs: overrides for that technique's parameters.
+
+        Raises:
+            KeyError: if a keyword is not one of the technique's parameters.
+        """
+        technique_dict: dict = globals()[technique + "_DICT"].copy()
+        # Held in minutes here, as the impedance hold is, and passed to the
+        # instrument in seconds
+        technique_dict.update(
+            {
+                "duration_step": [duration_step * 60],
+                "record_every_dt": record_time,
+            }
+        )
+        if technique == "CP":
+            technique_dict.update({"current_step": [applied_step]})
+        else:
+            technique_dict.update({"voltage_step": [applied_step]})
+        for key in kwargs.keys():
+            if key not in technique_dict:
+                raise KeyError(
+                    f"Biologic technique {technique} does not contain "
+                    f"keyword argument {key}"
+                )
+        technique_dict.update(kwargs)
+        self._eis = dc(**technique_dict)
 
     def set_parameters(
         self,
@@ -198,20 +307,25 @@ class Biologic(NupylabInstrument):
             amplitude: eis amplitude in Volt or Amp, depending on whether technique is
                 PEIS or GEIS.
             points_per_decade: eis frequency points per decade.
-            technique: eis technique to run, must be `PEIS`, `GEIS`, `SPEIS`, or
-                `SGEIS`. Defaults to `PEIS`.
-            eis_condition: function indicating whether to begin eis measurement.
-            **kwargs: additional kwargs to pass to `technique`.
+            technique: technique to run, one of :data:`TECHNIQUES`. The
+                impedance techniques sweep frequency about `initial_step`;
+                `CA` holds a potential and `CP` a current, for
+                `duration_step`, and ignore the frequency, amplitude and
+                points per decade arguments.
+            eis_condition: function indicating whether to begin the
+                measurement, which is held off in OCV until it is true.
+            **kwargs: additional kwargs to pass to `technique`, such as
+                `i_range` and `bandwidth`.
 
         Raises:
             KeyError: if `technique` is not supported.
         """
         technique = technique.upper()
-        if technique not in ("PEIS", "GEIS", "SPEIS", "SGEIS"):
+        if technique not in TECHNIQUES:
             raise KeyError(
-                f"Technique {technique} must be `PEIS`, `GEIS`, `SPEIS`, or `SGEIS`."
+                f"Technique {technique} must be one of {', '.join(TECHNIQUES)}."
             )
-        eis: Type[Technique] = getattr(
+        technique_class: Type[Technique] = getattr(
             importlib.import_module("nupylab.drivers.biologic"), technique
         )
         self.ocv: OCV = OCV(
@@ -221,18 +335,29 @@ class Biologic(NupylabInstrument):
             e_range="KBIO_ERANGE_AUTO",
         )
         self._eis_condition = eis_condition
-        self._initialize_eis(
-            initial_step,
-            duration_step,
-            maximum_frequency,
-            minimum_frequency,
-            amplitude,
-            points_per_decade,
-            record_time,
-            technique,
-            eis,
-            **kwargs,
-        )
+        self._technique = technique
+        if technique in DC_TECHNIQUES:
+            self._initialize_dc(
+                initial_step,
+                duration_step,
+                record_time,
+                technique,
+                technique_class,
+                **kwargs,
+            )
+        else:
+            self._initialize_eis(
+                initial_step,
+                duration_step,
+                maximum_frequency,
+                minimum_frequency,
+                amplitude,
+                points_per_decade,
+                record_time,
+                technique,
+                technique_class,
+                **kwargs,
+            )
         self._finished = False
         self._parameters = True  # Placeholder just to indicate parameters are set.
 
@@ -289,7 +414,14 @@ class Biologic(NupylabInstrument):
             if kbio_data is None:
                 continue
 
-            if "freq" in kbio_data.data_field_names:  # Measuring PEIS
+            if "I" in kbio_data.data_field_names and (
+                "freq" not in kbio_data.data_field_names
+            ):  # Measuring CA or CP, which report Ewe and I and no impedance
+                data.append((
+                    DataTuple(self.data_label[0], kbio_data.Ewe),
+                    DataTuple(self.data_label[1], kbio_data.I),)
+                )
+            elif "freq" in kbio_data.data_field_names:  # Measuring PEIS
                 abs_z = kbio_data.abs_Ewe_numpy / kbio_data.abs_I_numpy
                 z_phase = kbio_data.Phase_Zwe_numpy
                 z_re = abs_z * np.cos(z_phase)
@@ -375,6 +507,18 @@ class Biologic(NupylabInstrument):
                                 ewe = float(values[-1])
                             continue
                         columns = [np.atleast_1d(d.value) for d in channel_data]
+                        if len(columns) == 2:  # CA or CP: Ewe and I, no sweep
+                            e_we, i = columns
+                            for n in range(len(i)):
+                                # Same width as an EIS row, so that a column
+                                # means the same thing whichever ran
+                                rows.append([
+                                    "", "", "", "", "",
+                                    float(e_we[n]), float(i[n]),
+                                ])
+                            if e_we.size:
+                                ewe = float(e_we[-1])
+                            continue
                         e_we, i, freq, z_re, z_im, abs_z, phase = columns
                         for n in range(len(freq)):
                             rows.append([
@@ -430,6 +574,9 @@ class Biologic(NupylabInstrument):
                 self._last_toggle = 0.0
                 self._z_re: List[float] = []
                 self._z_im: List[float] = []
+                # CA and CP plot current over time where EIS plots a Nyquist
+                self._dc_times: List[float] = []
+                self._dc_current: List[float] = []
                 self.live_plot = LivePlotWidget(
                     "Nyquist Plot", "-Z_im (Ω)", n_traces=1
                 )
@@ -449,7 +596,13 @@ class Biologic(NupylabInstrument):
                 layout = QtWidgets.QFormLayout()
 
                 self.technique = QtWidgets.QComboBox()
-                self.technique.addItems(["PEIS", "GEIS", "SPEIS", "SGEIS"])
+                self.technique.addItems(list(TECHNIQUES))
+                self.technique.setToolTip(
+                    "Impedance sweeps (PEIS, SPEIS, GEIS, SGEIS) hold the "
+                    "initial value and then sweep frequency about it. CA "
+                    "holds a potential and CP a current for the hold time, "
+                    "recording Ewe and I."
+                )
                 self.technique.currentTextChanged.connect(self._on_technique_changed)
                 layout.addRow("Technique:", self.technique)
 
@@ -491,6 +644,27 @@ class Biologic(NupylabInstrument):
                 )
                 self._labelled_row(layout, "Record every:", self.record_time, "How often a point is recorded")
 
+                self.i_range = QtWidgets.QComboBox()
+                self.i_range.addItems(list(I_RANGE_CHOICES))
+                self.i_range.setCurrentText("Auto")
+                self._labelled_row(
+                    layout, "I range:", self.i_range, I_RANGE_TOOLTIP
+                )
+
+                self.bandwidth = QtWidgets.QComboBox()
+                self.bandwidth.addItems(list(BANDWIDTH_CHOICES))
+                self.bandwidth.setCurrentText("8")
+                self._labelled_row(
+                    layout, "Bandwidth:", self.bandwidth, BANDWIDTH_TOOLTIP
+                )
+
+                # E range is not offered, being fixed per technique, but what
+                # it does belongs beside the two that are
+                self.e_range_label = QtWidgets.QLabel("E range: set in code")
+                self.e_range_label.setStyleSheet("color: gray;")
+                self.e_range_label.setToolTip(E_RANGE_TOOLTIP)
+                layout.addRow(self.e_range_label)
+
                 btn_layout = QtWidgets.QHBoxLayout()
                 btn_layout.setSpacing(4)
                 self.connect_btn = QtWidgets.QPushButton(self.CONNECT_TEXT)
@@ -518,6 +692,34 @@ class Biologic(NupylabInstrument):
                 layout.addRow(self.ewe_label)
                 layout.addRow(self.status_label)
                 self.setLayout(layout)
+                self._form = layout
+                # Shown only for the impedance techniques, which are what
+                # sweeps a frequency range at an amplitude
+                self._sweep_fields = (
+                    self.max_freq, self.min_freq, self.amplitude, self.ppd
+                )
+                self._on_technique_changed(self.technique.currentText())
+
+            def _set_field_visible(self, field, visible):
+                """Show or hide a form row, label and all.
+
+                Args:
+                    field: the input widget whose row to show or hide.
+                    visible: whether the row should be shown.
+                """
+                form = self._form
+                if hasattr(form, "setRowVisible"):
+                    try:
+                        form.setRowVisible(field, visible)
+                        return
+                    except Exception:
+                        pass
+                # Qt before 6.4 has no setRowVisible, so hide both halves.
+                # The row then collapses to its spacing rather than away.
+                label = form.labelForField(field)
+                if label is not None:
+                    label.setVisible(visible)
+                field.setVisible(visible)
 
             @staticmethod
             def _labelled_row(layout, title, field, tip):
@@ -568,16 +770,45 @@ class Biologic(NupylabInstrument):
                     self._last_toggle = time.monotonic()
 
             def _on_technique_changed(self, technique):
-                # PEIS/SPEIS are potential controlled, GEIS/SGEIS current
+                # PEIS/SPEIS/CA are potential controlled, the rest current
                 # controlled. The entry stays on the same step of the set it
                 # is given, so mV becomes mA rather than A.
                 units = (
                     POTENTIAL_UNITS
-                    if technique in ("PEIS", "SPEIS")
+                    if technique in POTENTIAL_CONTROLLED
                     else CURRENT_UNITS
                 )
                 self.initial_step.set_units(units)
                 self.amplitude.set_units(units)
+
+                # CA and CP apply a value and hold it, so there is no sweep
+                # to configure and the four sweep rows would only mislead
+                sweeping = technique in AC_TECHNIQUES
+                for field in self._sweep_fields:
+                    self._set_field_visible(field, sweeping)
+
+                applied = "Ewe" if technique in POTENTIAL_CONTROLLED else "I"
+                if sweeping:
+                    step_tip = (
+                        f"Initial {applied} held before the sweep, which is "
+                        "then run about it"
+                    )
+                    hold_tip = "How long to hold the initial value before EIS"
+                else:
+                    step_tip = f"{applied} to apply and hold"
+                    hold_tip = f"How long to hold {applied} for"
+                self._retip(self.initial_step, step_tip)
+                self._retip(self.duration_step, hold_tip)
+                self.run_btn.setText(
+                    "Run EIS" if sweeping else f"Run {technique}"
+                )
+
+            def _retip(self, field, tip):
+                """Change a row's explanation on both halves of the row."""
+                field.setToolTip(tip)
+                label = self._form.labelForField(field)
+                if label is not None:
+                    label.setToolTip(tip)
 
             def _abort_if_needed(self):
                 if self._abort_callback:
@@ -623,8 +854,10 @@ class Biologic(NupylabInstrument):
 
             def run_eis(self):
                 self._abort_if_needed()
+                technique = self.technique.currentText()
+                sweeping = technique in AC_TECHNIQUES
                 try:
-                    if self.min_freq.value() >= self.max_freq.value():
+                    if sweeping and self.min_freq.value() >= self.max_freq.value():
                         raise ValueError(
                             "Min frequency must be less than max frequency"
                         )
@@ -640,25 +873,40 @@ class Biologic(NupylabInstrument):
                         self.min_freq.value(),
                         self.amplitude.value(),
                         self.ppd.value(),
-                        self.technique.currentText(),
-                        lambda: True,  # Skip OCV wait, begin EIS immediately
+                        technique,
+                        lambda: True,  # Skip OCV wait, begin measuring at once
+                        i_range=I_RANGE_CHOICES[self.i_range.currentText()],
+                        bandwidth=BANDWIDTH_CHOICES[self.bandwidth.currentText()],
                     )
                     instrument.start()
                     self._z_re, self._z_im = [], []
+                    self._dc_times, self._dc_current = [], []
                     self.live_plot.clear()
                     self._set_running(True)
                     self.timer.start(1000)
-                    self.status_label.setText("Status: EIS running...")
-                    _control_log.info(
-                        "Biologic %s started: %.4g–%.4g Hz, amplitude %.4g, "
-                        "hold %.1f min",
-                        self.technique.currentText(), self.max_freq.value(),
-                        self.min_freq.value(), self.amplitude.value(),
-                        self.duration_step.value()
-                    )
+                    self.status_label.setText(f"Status: {technique} running...")
+                    if sweeping:
+                        _control_log.info(
+                            "Biologic %s started: %.4g–%.4g Hz, amplitude %.4g, "
+                            "hold %.1f min, I range %s, bandwidth %s",
+                            technique, self.max_freq.value(),
+                            self.min_freq.value(), self.amplitude.value(),
+                            self.duration_step.value(),
+                            self.i_range.currentText(),
+                            self.bandwidth.currentText(),
+                        )
+                    else:
+                        _control_log.info(
+                            "Biologic %s started: applying %.4g for %.1f min, "
+                            "I range %s, bandwidth %s",
+                            technique, self.initial_step.value(),
+                            self.duration_step.value(),
+                            self.i_range.currentText(),
+                            self.bandwidth.currentText(),
+                        )
                 except Exception as e:
                     self.status_label.setText(f"Status: Error — {e}")
-                    _control_log.error("Biologic EIS start failed: %s", e)
+                    _control_log.error("Biologic %s start failed: %s", technique, e)
 
             def stop_eis(self):
                 self._abort_if_needed()
@@ -697,18 +945,34 @@ class Biologic(NupylabInstrument):
                 self.ewe_label.setText(f"Ewe: {ewe:.4f} V    I: {i:.4e} A")
 
             def _on_result(self, rows, ewe):
+                technique = self.technique.currentText()
+                sweeping = technique in AC_TECHNIQUES
                 if rows:
                     for row in rows:
-                        self._z_re.append(row[1])
-                        self._z_im.append(row[2])
+                        if sweeping:
+                            self._z_re.append(row[1])
+                            self._z_im.append(row[2])
+                        else:
+                            # The instrument records every `record_time`, so
+                            # counting points gives the time each was taken.
+                            # It is the live view only; the recorded file is
+                            # stamped by the recorder itself.
+                            self._dc_times.append(
+                                len(self._dc_times) * self.record_time.value()
+                            )
+                            self._dc_current.append(row[6])
                         self.data_recorded.emit(row)
                     try:
-                        self.live_plot.set_xy(self._z_re, self._z_im)
-                        self.live_plot.set_labels("Z_re (Ω)", "-Z_im (Ω)")
+                        if sweeping:
+                            self.live_plot.set_xy(self._z_re, self._z_im)
+                            self.live_plot.set_labels("Z_re (Ω)", "-Z_im (Ω)")
+                        else:
+                            self.live_plot.set_xy(self._dc_times, self._dc_current)
+                            self.live_plot.set_labels("Time (s)", "I (A)")
                     except Exception:
                         pass
                     self.status_label.setText(
-                        f"Status: EIS running... {len(self._z_re)} points"
+                        f"Status: {technique} running... {self._point_count()} points"
                     )
                 if instrument.finished:
                     # Poll once more after channel stops to collect buffered data
@@ -716,11 +980,18 @@ class Biologic(NupylabInstrument):
                         self.timer.stop()
                         self._set_running(False)
                         self.status_label.setText(
-                            f"Status: EIS complete ({len(self._z_re)} points)"
+                            f"Status: {technique} complete "
+                            f"({self._point_count()} points)"
                         )
-                        _control_log.info("Biologic EIS complete")
+                        _control_log.info("Biologic %s complete", technique)
                     else:
                         self._final_poll = True
+
+            def _point_count(self):
+                """Get how many points the running technique has returned."""
+                if self.technique.currentText() in AC_TECHNIQUES:
+                    return len(self._z_re)
+                return len(self._dc_current)
 
             def _on_error(self, e):
                 self.timer.stop()
@@ -811,6 +1082,30 @@ SGEIS_DICT = {
     "bandwidth": "KBIO_BW_5",
 }
 
+CA_DICT = {
+    "voltage_step": [0.0],
+    "duration_step": [5.0],
+    "vs_initial": False,
+    "n_cycles": 0,
+    "record_every_dt": 0.1,
+    "record_every_di": 5.0e-6,
+    "i_range": "KBIO_IRANGE_AUTO",
+    "e_range": "KBIO_ERANGE_2_5",
+    "bandwidth": "KBIO_BW_8",
+}
+
+CP_DICT = {
+    "current_step": [0.0],
+    "duration_step": [5.0],
+    "vs_initial": False,
+    "n_cycles": 0,
+    "record_every_dt": 0.1,
+    "record_every_de": 0.001,
+    "i_range": "KBIO_IRANGE_AUTO",
+    "e_range": "KBIO_ERANGE_2_5",
+    "bandwidth": "KBIO_BW_8",
+}
+
 _RANGE_UNITS = {"pA": 1e-12, "nA": 1e-9, "uA": 1e-6, "mA": 1e-3, "A": 1.0}
 
 
@@ -826,13 +1121,22 @@ def _range_limit(range_name: str) -> Optional[float]:
     return None
 
 
-def eis_value_errors(technique: str, initial_step: float, amplitude: float) -> dict:
-    """Check EIS bias and amplitude against the technique's configured range.
+def eis_value_errors(
+    technique: str,
+    initial_step: float,
+    amplitude: float,
+    i_range: Optional[str] = None,
+) -> dict:
+    """Check an applied value, and an EIS amplitude, against their range.
 
     Args:
-        technique: `PEIS`, `SPEIS`, `GEIS`, or `SGEIS`.
-        initial_step: initial potential (V) or current (A) step.
-        amplitude: EIS amplitude in V or A, depending on technique.
+        technique: one of :data:`TECHNIQUES`.
+        initial_step: applied potential (V) or current (A). For `CA` and `CP`
+            this is the value held rather than a bias beneath a sweep.
+        amplitude: EIS amplitude in V or A, depending on technique. Ignored
+            for `CA` and `CP`, which have no amplitude.
+        i_range: current range in use, as a key or a value of
+            :data:`I_RANGE_CHOICES`. Defaults to the technique's own.
 
     Returns:
         Dict mapping `initial_step` and/or `amplitude` to an error message. Empty if
@@ -840,14 +1144,24 @@ def eis_value_errors(technique: str, initial_step: float, amplitude: float) -> d
     """
     technique = technique.upper()
     technique_dict = globals()[technique + "_DICT"]
-    if technique in ("PEIS", "SPEIS"):
+    if technique in POTENTIAL_CONTROLLED:
         quantity, unit = "potential", "V"
         limit = _range_limit(technique_dict["e_range"])
     else:
         quantity, unit = "current", "A"
-        limit = _range_limit(technique_dict["i_range"])
+        chosen = I_RANGE_CHOICES.get(i_range, i_range) or technique_dict["i_range"]
+        limit = _range_limit(chosen)
 
     errors = {}
+    if technique in DC_TECHNIQUES:
+        # No sweep, so no amplitude to check, and the applied value is the
+        # whole of what the technique does
+        if limit is not None and abs(initial_step) > limit:
+            errors["initial_step"] = (
+                f"{technique} {quantity} {initial_step:g} {unit} is outside the "
+                f"±{limit:g} {unit} {quantity} range"
+            )
+        return errors
     if amplitude <= 0:
         errors["amplitude"] = f"{technique} amplitude must be greater than 0 {unit}"
     elif limit is not None and amplitude > limit:

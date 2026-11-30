@@ -84,6 +84,7 @@ class TableModel(QtCore.QAbstractTableModel):
             df: Optional[pd.DataFrame] = None,
             float_digits: int = 1,
             row_validator: Optional[Callable[[Dict[str, str]], Dict[str, str]]] = None,
+            column_tooltips: Optional[Dict[str, str]] = None,
             parent=None,
     ) -> None:
         """Set initial view.
@@ -92,6 +93,10 @@ class TableModel(QtCore.QAbstractTableModel):
             row_validator: optional function taking a row as {column label: cell
                 text} and returning {column label: error message} for invalid cells.
                 Invalid cells are shown in red with a trailing `!`.
+            column_tooltips: optional {column label: explanation}, shown on
+                hover over that column's heading. For a column whose effect is
+                not plain from its heading, such as one holding a setting
+                whose cost is a trade-off.
         """
         self.df: pd.DataFrame
         if df is None:
@@ -100,6 +105,7 @@ class TableModel(QtCore.QAbstractTableModel):
             self.df = df
         self.float_digits: int = float_digits
         self.row_validator = row_validator
+        self.column_tooltips: Dict[str, str] = column_tooltips or {}
         self.errors: Dict[Tuple[int, int], str] = {}  # (row, column): message
         super().__init__(parent)
         self.validate()
@@ -153,10 +159,16 @@ class TableModel(QtCore.QAbstractTableModel):
         return None
 
     def headerData(self, section, orientation, role) -> Optional[str]:
-        """Set header content."""
-        if (role == QtCore.Qt.ItemDataRole.DisplayRole
-                and orientation == QtCore.Qt.Orientation.Horizontal):
-            return str(self.df.columns[section])
+        """Set header content, and what a column means on hover."""
+        if orientation != QtCore.Qt.Orientation.Horizontal:
+            return None
+        if section >= len(self.df.columns):
+            return None
+        label = str(self.df.columns[section])
+        if role == QtCore.Qt.ItemDataRole.DisplayRole:
+            return label
+        if role == QtCore.Qt.ItemDataRole.ToolTipRole:
+            return self.column_tooltips.get(label)
         return None
 
     def setData(self, index, value, role) -> bool:
@@ -248,6 +260,7 @@ class ParameterTable(QtWidgets.QTableView):
         float_digits: int = 1,
         combo_columns: Dict[int, List[str]] = None,  # {col_index: [choices]}
         row_validator: Optional[Callable[[Dict[str, str]], Dict[str, str]]] = None,
+        column_tooltips: Optional[Dict[str, str]] = None,
         parent=None
     ) -> None:
         """Connect to view model and configure basic appearance.
@@ -255,12 +268,17 @@ class ParameterTable(QtWidgets.QTableView):
         Args:
            float_digits (int): float-point resolution in table
            row_validator: optional row check, see :class:`TableModel`
+           column_tooltips: optional {column label: explanation}, see
+               :class:`TableModel`
            parent: parent class
         """
         super().__init__(parent)
         df = pd.DataFrame(columns=table_columns)
         model = TableModel(
-            df=df, float_digits=float_digits, row_validator=row_validator
+            df=df,
+            float_digits=float_digits,
+            row_validator=row_validator,
+            column_tooltips=column_tooltips,
         )
         self.setModel(model)
         if combo_columns:
@@ -343,6 +361,7 @@ class ParameterTableWidget(TabWidget, QtWidgets.QWidget):
             combo_columns: List[int] = None,
             parameters_dir: str = "",
             row_validator: Optional[Callable[[Dict[str, str]], Dict[str, str]]] = None,
+            column_tooltips: Optional[Dict[str, str]] = None,
             parent=None
     ) -> None:
         """Initialize UI and layout.
@@ -357,6 +376,7 @@ class ParameterTableWidget(TabWidget, QtWidgets.QWidget):
         self.float_digits = float_digits
         self.parameters_dir = parameters_dir
         self.row_validator = row_validator
+        self.column_tooltips = column_tooltips
         self._setup_ui(table_columns, combo_columns)
         self._layout()
 
@@ -369,6 +389,7 @@ class ParameterTableWidget(TabWidget, QtWidgets.QWidget):
             float_digits=self.float_digits,
             combo_columns=combo_columns,
             row_validator=self.row_validator,
+            column_tooltips=self.column_tooltips,
             parent=self,
         )
 

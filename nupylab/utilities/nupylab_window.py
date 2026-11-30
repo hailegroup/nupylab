@@ -180,7 +180,7 @@ class NupylabWindow(ManagedDockWindow):
                 procedure_class,
                 inputs_in_scrollarea=True,
                 widget_list=(
-                    ParameterTableWidget("Experiment Parameters", table_column_labels, combo_columns=combo_col_dict, parameters_dir=parameters_dir, row_validator=row_validator,),
+                    ParameterTableWidget("Experiment Parameters", table_column_labels, combo_columns=combo_col_dict, parameters_dir=parameters_dir, row_validator=row_validator, column_tooltips=getattr(procedure_class, "TABLE_TOOLTIPS", None),),
                 ),
                 **kwargs,
             )

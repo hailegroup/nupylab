@@ -142,7 +142,15 @@ from typing import Dict, List, Optional, Tuple, Type, Union
 # Instrument Imports #
 from nupylab.drivers.aeraFC_PA78x import AeraFCPA78x
 from nupylab.instruments.ac_potentiostat.biologic import Biologic as Potentiostat
-from nupylab.instruments.ac_potentiostat.biologic import eis_value_errors
+from nupylab.instruments.ac_potentiostat.biologic import (
+    BANDWIDTH_CHOICES,
+    BANDWIDTH_TOOLTIP,
+    DC_TECHNIQUES,
+    I_RANGE_CHOICES,
+    I_RANGE_TOOLTIP,
+    TECHNIQUES,
+    eis_value_errors,
+)
 from nupylab.instruments.heater.eurotherm2200 import Eurotherm2200
 from nupylab.instruments.heater.eurotherm2400 import Eurotherm2400
 from nupylab.instruments.heater.eurotherm3216 import Eurotherm3216
@@ -1082,7 +1090,9 @@ class S2Procedure(nupylab_procedure.NupylabProcedure):
     resources = list_resources() or ("No instruments found",)
     Potentiostat_options = ["Biologic",]
     Biologic_models = ["SP200", "SP300"]
-    EIS_techniques = ["PEIS", "SPEIS", "GEIS", "SGEIS"]
+    # CA and CP are not impedance techniques, but they are chosen in the
+    # same column and run by the same instrument, so they are listed here
+    EIS_techniques = list(TECHNIQUES)
     Furnace_options = list(FURNACE_TYPES)
 
     # S2's furnace controller sits on COM1
@@ -1138,6 +1148,20 @@ class S2Procedure(nupylab_procedure.NupylabProcedure):
     )
     potentiostat_technique = ListParameter(
         "EIS Technique", default="PEIS", choices=EIS_techniques, ui_class=None
+    )
+    # Full scale of the current measurement, and the speed of the control
+    # loop. What each one costs is in their tooltips, see `TABLE_TOOLTIPS`.
+    i_range: ListParameter = ListParameter(
+        "I Range",
+        choices=list(I_RANGE_CHOICES),
+        default="Auto",
+        ui_class=None,
+    )
+    bandwidth: ListParameter = ListParameter(
+        "Bandwidth",
+        choices=list(BANDWIDTH_CHOICES),
+        default="8",
+        ui_class=None,
     )
 
     # pO2 Sensor Parameters
@@ -1263,7 +1287,31 @@ class S2Procedure(nupylab_procedure.NupylabProcedure):
         "Maximum Frequency [Hz]": "maximum_frequency",
         "Minimum Frequency [Hz]": "minimum_frequency",
         "Amplitude Voltage [V]": "amplitude_voltage",
-        "Points per Decade": "points_per_decade"
+        "Points per Decade": "points_per_decade",
+        "I Range": "i_range",
+        "Bandwidth": "bandwidth",
+    }
+
+    #: What a column means, shown on hover over its heading. Only the columns
+    #: whose effect is not obvious from the heading need one.
+    TABLE_TOOLTIPS: Dict[str, str] = {
+        "EIS Technique": (
+            "PEIS, SPEIS, GEIS and SGEIS sweep frequency about the initial "
+            "value. CA holds a potential and CP a current for the hold time, "
+            "recording Ewe and I, and ignore the frequency, amplitude and "
+            "points per decade columns."
+        ),
+        "Initial Ewe or I [V or A]": (
+            "For a sweep, the value held before it and swept about. For CA "
+            "the potential to apply, and for CP the current."
+        ),
+        "Hold before EIS [min]": (
+            "For a sweep, how long the initial value is held before it. For "
+            "CA and CP, how long the applied value is held, which is the "
+            "whole measurement."
+        ),
+        "I Range": I_RANGE_TOOLTIP,
+        "Bandwidth": BANDWIDTH_TOOLTIP,
     }
 
     # Entries in axes must have matches in procedure DATA_COLUMNS.
@@ -1344,12 +1392,20 @@ class S2Procedure(nupylab_procedure.NupylabProcedure):
         technique = str(row.get("potentiostat_technique", "")).strip().upper()
         if technique not in cls.EIS_techniques:
             technique = cls.potentiostat_technique.default
+        i_range = str(row.get("i_range", "")).strip() or cls.i_range.default
         try:
             initial_step = float(row["initial_step"])
-            amplitude = float(row["amplitude_voltage"])
         except (KeyError, TypeError, ValueError):
             return {}  # Blank or non-numeric cells are reported when queueing
-        errors = eis_value_errors(technique, initial_step, amplitude)
+        if technique in DC_TECHNIQUES:
+            # No sweep, so the amplitude cell is not read and may be blank
+            amplitude = 0.0
+        else:
+            try:
+                amplitude = float(row["amplitude_voltage"])
+            except (KeyError, TypeError, ValueError):
+                return {}
+        errors = eis_value_errors(technique, initial_step, amplitude, i_range)
         return {
             {"initial_step": "initial_step", "amplitude": "amplitude_voltage"}[k]: v
             for k, v in errors.items()
@@ -1432,6 +1488,8 @@ class S2Procedure(nupylab_procedure.NupylabProcedure):
                 self.points_per_decade,
                 self.potentiostat_technique,
                 lambda: furnace.finished,
+                i_range=I_RANGE_CHOICES[str(self.i_range)],
+                bandwidth=BANDWIDTH_CHOICES[str(self.bandwidth)],
             )
         else:
             self.active_instruments = [furnace]
